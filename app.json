@@ -1,0 +1,16 @@
+{
+  "expo": {
+    "name": "WhereMyTime",
+    "slug": "wheremytime",
+    "scheme": "wheremytime",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "plugins": [
+      "expo-router",
+      "expo-secure-store"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
