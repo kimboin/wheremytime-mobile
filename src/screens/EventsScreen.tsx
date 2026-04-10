@@ -17,6 +17,7 @@ import {
   Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { mobileApiClient } from "@/api/client";
@@ -77,6 +78,14 @@ type CalendarDay = {
 };
 
 const repeatRules = ["NONE", "DAILY", "WEEKLY", "BIWEEKLY", "MONTHLY", "YEARLY"];
+const repeatRuleLabels: Record<string, string> = {
+  NONE: "반복 안 함",
+  DAILY: "매일",
+  WEEKLY: "매주",
+  BIWEEKLY: "2주마다",
+  MONTHLY: "매월",
+  YEARLY: "매년",
+};
 const travelTimeOptions = [
   { value: "0", label: "없음" },
   { value: "5", label: "5분" },
@@ -145,6 +154,11 @@ function formatInputTime(value: string | null) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatRepeatRuleLabel(value: string | null) {
+  if (!value) return repeatRuleLabels.NONE;
+  return repeatRuleLabels[value] ?? value;
 }
 
 function formatMinutes(minutes: number) {
@@ -354,6 +368,10 @@ function formatMonthTitle(value: Date) {
   return `${value.getFullYear()}년 ${value.getMonth() + 1}월`;
 }
 
+function addMonths(value: Date, amount: number) {
+  return new Date(value.getFullYear(), value.getMonth() + amount, 1);
+}
+
 function getMonthRange(baseDate: Date) {
   const start = new Date(baseDate.getFullYear(), baseDate.getMonth(), 1);
   const end = new Date(baseDate.getFullYear(), baseDate.getMonth() + 1, 0);
@@ -385,7 +403,7 @@ function buildCalendarDays(baseDate: Date, events: EventItem[]): CalendarDay[] {
       isToday: dateKey === toDateString(new Date()),
       eventCount: dayEvents.length,
       totalMinutes: dayEvents.reduce((sum, event) => sum + event.minutes, 0),
-      eventTitles: dayEvents.slice(0, 2).map((event) => ({
+      eventTitles: dayEvents.slice(0, 3).map((event) => ({
         title: event.title,
         color: event.activityColor,
       })),
@@ -503,6 +521,7 @@ export default function EventsScreen() {
   const navigation = useNavigation();
   const params = useLocalSearchParams<{
     date?: string;
+    view?: string;
     compose?: string;
     eventId?: string;
     occurrenceDate?: string;
@@ -511,9 +530,11 @@ export default function EventsScreen() {
     draftMode?: string;
   }>();
   const { isAuthenticated, isLoading } = useAuth();
+  const { width: windowWidth } = useWindowDimensions();
 
   const todayKey = useMemo(() => toDateString(new Date()), []);
   const externalDate = typeof params.date === "string" ? params.date : null;
+  const isDayView = params.view === "day";
   const draftStartAt = typeof params.startAt === "string" ? params.startAt : null;
   const draftEndAt = typeof params.endAt === "string" ? params.endAt : null;
   const isTimedDraft = params.draftMode === "timer" && !!draftStartAt && !!draftEndAt;
@@ -542,13 +563,29 @@ export default function EventsScreen() {
   const [datePickerMonth, setDatePickerMonth] = useState(() => new Date());
   const [isAutoCreatingDraft, setIsAutoCreatingDraft] = useState(false);
   const [preferredQuickTrackActivityId, setPreferredQuickTrackActivityId] = useState<number | null>(null);
+  const [calendarPagerWidth, setCalendarPagerWidth] = useState(0);
   const hourWheelRef = useRef<FlatList<WheelItem>>(null);
   const minuteWheelRef = useRef<FlatList<WheelItem>>(null);
+  const calendarPagerRef = useRef<ScrollView>(null);
 
   const range = useMemo(() => getMonthRange(calendarMonth), [calendarMonth]);
   const calendarDays = useMemo(
     () => buildCalendarDays(calendarMonth, events),
     [calendarMonth, events],
+  );
+  const calendarPageWidth = calendarPagerWidth || Math.max(windowWidth - 20, 0);
+  const calendarPageHeight = Math.max(Math.min(windowWidth * 1.16, 620), 500);
+  const calendarPages = useMemo(
+    () =>
+      [-1, 0, 1].map((offset) => {
+        const month = addMonths(calendarMonth, offset);
+        return {
+          key: `${month.getFullYear()}-${month.getMonth()}`,
+          month,
+          days: offset === 0 ? calendarDays : buildCalendarDays(month, events),
+        };
+      }),
+    [calendarDays, calendarMonth, events],
   );
   const selectedEvents = useMemo(
     () => sortEventsByTime(events.filter((event) => event.occurrenceDate === selectedDate)),
@@ -567,11 +604,6 @@ export default function EventsScreen() {
   const selectedHourlySchedule = useMemo(
     () => buildHourlySchedule(selectedEvents),
     [selectedEvents],
-  );
-  const monthTotalMinutes = events.reduce((sum, event) => sum + event.minutes, 0);
-  const monthRemainingMinutes = useMemo(
-    () => getMonthRemainingMinutes(calendarMonth, events),
-    [calendarMonth, events],
   );
   const selectedActivity = activities.find((item) => String(item.id) === form.activityTypeId) ?? null;
   const selectedTarget = targets.find((item) => String(item.id) === form.targetId) ?? null;
@@ -628,6 +660,11 @@ export default function EventsScreen() {
       setSelectedDate(range.start);
     }
   }, [calendarMonth, range.start, selectedDate]);
+
+  useEffect(() => {
+    if (calendarPageHeight <= 0) return;
+    calendarPagerRef.current?.scrollTo({ y: calendarPageHeight, animated: false });
+  }, [calendarMonth, calendarPageHeight]);
 
   useEffect(() => {
     void (async () => {
@@ -904,6 +941,7 @@ export default function EventsScreen() {
       eventId: undefined,
       occurrenceDate: undefined,
       date: undefined,
+      view: undefined,
       startAt: undefined,
       endAt: undefined,
       draftMode: undefined,
@@ -994,6 +1032,26 @@ export default function EventsScreen() {
     await submitWithScope("ALL");
   };
 
+  const handleCalendarPagerMomentumEnd = useCallback(
+    (event: { nativeEvent: NativeScrollEvent }) => {
+      if (calendarPageHeight <= 0) return;
+      const pageIndex = Math.round(event.nativeEvent.contentOffset.y / calendarPageHeight);
+      if (pageIndex === 1) return;
+
+      setCalendarMonth((value) => addMonths(value, pageIndex < 1 ? -1 : 1));
+    },
+    [calendarPageHeight],
+  );
+
+  const returnToCalendar = useCallback(() => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+      return;
+    }
+
+    router.replace("/events");
+  }, [navigation, router]);
+
   const submitWithScope = async (scope: "THIS" | "FOLLOWING" | "ALL") => {
     if (!form.startDate || !form.activityTypeId) {
       setError("날짜와 활동은 필수입니다.");
@@ -1077,7 +1135,10 @@ export default function EventsScreen() {
   };
 
   return (
-    <View style={styles.container}>
+    <SafeAreaView
+      style={styles.container}
+      edges={isDayView ? ["top", "left", "right"] : ["left", "right"]}
+    >
       <ScrollView
         contentContainerStyle={styles.content}
         refreshControl={
@@ -1091,120 +1152,150 @@ export default function EventsScreen() {
           />
         }
       >
-        <View style={styles.summaryRow}>
-          <Text style={styles.summaryText}>
-            이번 달 일정 {events.length}건 · 기록 시간 {formatMinutes(monthTotalMinutes)} · 남은 시간{" "}
-            {formatMinutes(monthRemainingMinutes)}
-          </Text>
-        </View>
-
-        <View style={[styles.card, styles.calendarCard]}>
-          <View style={styles.cardHeader}>
-            <Pressable
-              style={styles.monthButton}
-              onPress={() =>
-                setCalendarMonth((value) => new Date(value.getFullYear(), value.getMonth() - 1, 1))
-              }
-            >
-              <Text style={styles.monthButtonText}>이전</Text>
+        {isDayView ? (
+          <View style={styles.dayViewHeader}>
+            <Pressable style={styles.headerGhostButton} onPress={returnToCalendar}>
+              <Text style={styles.headerGhostText}>캘린더</Text>
             </Pressable>
-            <View style={styles.monthHeaderCenter}>
-              <Text style={styles.cardTitle}>{formatMonthTitle(calendarMonth)}</Text>
-              <Text style={styles.cardCaption}>{selectedDate}</Text>
+            <View style={styles.dayViewHeaderText}>
+              <Text style={styles.cardCaption}>선택 날짜 일정</Text>
+              <Text style={styles.selectedDateTitle}>{selectedDateLabel}</Text>
             </View>
-            <Pressable
-              style={styles.monthButton}
-              onPress={() =>
-                setCalendarMonth((value) => new Date(value.getFullYear(), value.getMonth() + 1, 1))
-              }
-            >
-              <Text style={styles.monthButtonText}>다음</Text>
-            </Pressable>
           </View>
-          <View style={styles.todayButtonRow}>
-            <Pressable
-              style={styles.todayButton}
-              onPress={() => {
-                const today = new Date();
-                setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1));
-                setSelectedDate(toDateString(today));
+        ) : null}
+
+        {!isDayView ? (
+          <View style={[styles.card, styles.calendarCard]}>
+            <View style={styles.cardHeader}>
+              <View style={styles.monthHeaderCenter}>
+                <Text style={styles.calendarMonthTitle}>{formatMonthTitle(calendarMonth)}</Text>
+                <Text style={styles.cardCaption}>{selectedDate}</Text>
+              </View>
+            </View>
+            <View style={styles.todayButtonRow}>
+              <Pressable
+                style={styles.todayButton}
+                onPress={() => {
+                  const today = new Date();
+                  setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1));
+                  setSelectedDate(toDateString(today));
+                }}
+              >
+                <Text style={styles.todayButtonText}>오늘</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.weekHeader}>
+              {["일", "월", "화", "수", "목", "금", "토"].map((label) => (
+                <Text key={label} style={styles.weekdayLabel}>
+                  {label}
+                </Text>
+              ))}
+            </View>
+
+            <View
+              style={[styles.calendarPagerViewport, { height: calendarPageHeight }]}
+              onLayout={(event) => {
+                const nextWidth = event.nativeEvent.layout.width;
+                if (nextWidth !== calendarPagerWidth) {
+                  setCalendarPagerWidth(nextWidth);
+                }
               }}
             >
-              <Text style={styles.todayButtonText}>오늘</Text>
-            </Pressable>
-          </View>
-
-          <View style={styles.weekHeader}>
-            {["일", "월", "화", "수", "목", "금", "토"].map((label) => (
-              <Text key={label} style={styles.weekdayLabel}>
-                {label}
-              </Text>
-            ))}
-          </View>
-
-          <View style={styles.calendarGrid}>
-            {calendarDays.map((day) => (
-              <Pressable
-                key={day.key}
-                onPress={() => {
-                  setSelectedDate(day.key);
-                  if (!day.isCurrentMonth) {
-                    const nextDate = new Date(`${day.key}T00:00:00`);
-                    setCalendarMonth(
-                      new Date(nextDate.getFullYear(), nextDate.getMonth(), 1),
-                    );
-                  }
-                }}
-                style={[
-                  styles.calendarCell,
-                  day.isToday ? styles.calendarCellToday : null,
-                  selectedDate === day.key ? styles.calendarCellSelected : null,
-                  !day.isCurrentMonth ? styles.calendarCellMuted : null,
-                ]}
+              <ScrollView
+                ref={calendarPagerRef}
+                nestedScrollEnabled
+                pagingEnabled
+                showsVerticalScrollIndicator={false}
+                bounces={false}
+                onMomentumScrollEnd={handleCalendarPagerMomentumEnd}
+                scrollEventThrottle={16}
               >
-                <Text
-                  style={[
-                    styles.calendarDate,
-                    !day.isCurrentMonth ? styles.calendarDateMuted : null,
-                    day.isToday ? styles.calendarDateToday : null,
-                    selectedDate === day.key ? styles.calendarDateSelected : null,
-                  ]}
-                >
-                  {day.date}
-                </Text>
-                {day.eventCount > 0 ? (
-                  <>
-                    {day.eventTitles.map((event, index) => (
-                      <Text
-                        key={`${day.key}-${event.title}-${index}`}
-                        numberOfLines={1}
-                        style={[
-                          styles.calendarEventTitle,
-                          { borderLeftColor: event.color ?? colors.primary },
-                          selectedDate === day.key ? styles.calendarEventTitleSelected : null,
-                        ]}
-                      >
-                        {event.title}
-                      </Text>
-                    ))}
-                    {day.eventCount > day.eventTitles.length ? (
-                      <Text
-                        style={[
-                          styles.calendarMoreLabel,
-                          selectedDate === day.key ? styles.calendarMoreLabelSelected : null,
-                        ]}
-                      >
-                        +{day.eventCount - day.eventTitles.length}
-                      </Text>
-                    ) : null}
-                  </>
-                ) : null}
-              </Pressable>
-            ))}
+                {calendarPages.map((page) => (
+                  <View
+                    key={page.key}
+                    style={[
+                      styles.calendarPage,
+                      { width: calendarPageWidth, height: calendarPageHeight },
+                    ]}
+                  >
+                    <View style={styles.calendarGrid}>
+                      {page.days.map((day) => (
+                        <Pressable
+                          key={day.key}
+                          onPress={() => {
+                            setSelectedDate(day.key);
+                            if (!day.isCurrentMonth) {
+                              const nextDate = new Date(`${day.key}T00:00:00`);
+                              setCalendarMonth(
+                                new Date(nextDate.getFullYear(), nextDate.getMonth(), 1),
+                              );
+                            }
+                            router.push({
+                              pathname: "/events-day",
+                              params: { date: day.key, view: "day" },
+                            });
+                          }}
+                          style={[
+                            styles.calendarCell,
+                            day.isToday ? styles.calendarCellToday : null,
+                            selectedDate === day.key ? styles.calendarCellSelected : null,
+                            !day.isCurrentMonth ? styles.calendarCellMuted : null,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.calendarDate,
+                              !day.isCurrentMonth ? styles.calendarDateMuted : null,
+                              day.isToday ? styles.calendarDateToday : null,
+                              selectedDate === day.key ? styles.calendarDateSelected : null,
+                            ]}
+                          >
+                            {day.date}
+                          </Text>
+                          {day.eventCount > 0 ? (
+                            <>
+                              {day.eventTitles.map((event, index) => (
+                                <Text
+                                  key={`${day.key}-${event.title}-${index}`}
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.calendarEventTitle,
+                                    { borderLeftColor: event.color ?? colors.primary },
+                                    selectedDate === day.key
+                                      ? styles.calendarEventTitleSelected
+                                      : null,
+                                  ]}
+                                >
+                                  {event.title}
+                                </Text>
+                              ))}
+                              {day.eventCount > day.eventTitles.length ? (
+                                <Text
+                                  style={[
+                                    styles.calendarMoreLabel,
+                                    selectedDate === day.key
+                                      ? styles.calendarMoreLabelSelected
+                                      : null,
+                                  ]}
+                                >
+                                  +{day.eventCount - day.eventTitles.length}
+                                </Text>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </Pressable>
+                      ))}
+                    </View>
+                  </View>
+                ))}
+              </ScrollView>
+            </View>
           </View>
-        </View>
+        ) : null}
 
-        <View style={styles.card}>
+        {isDayView ? (
+          <View style={styles.card}>
           <View style={styles.cardHeader}>
             <View style={styles.selectedHeader}>
               <Text style={styles.cardTitle}>선택 날짜 일정</Text>
@@ -1373,12 +1464,8 @@ export default function EventsScreen() {
               </View>
             </View>
           </View>
-        </View>
-        <View style={styles.quickLinkRow}>
-          <Pressable style={styles.quickLinkButton} onPress={() => router.push("/activities")}>
-            <Text style={styles.quickLinkButtonText}>활동 관리로 이동</Text>
-          </Pressable>
-        </View>
+          </View>
+        ) : null}
       </ScrollView>
       <Pressable
         style={styles.floatingAddButton}
@@ -1493,7 +1580,7 @@ export default function EventsScreen() {
                   onPress={() => setSelectionSheet("repeat")}
                 >
                   <Text style={styles.selectorLabel}>반복</Text>
-                  <Text style={styles.selectorValue}>{form.repeatRule}</Text>
+                  <Text style={styles.selectorValue}>{formatRepeatRuleLabel(form.repeatRule)}</Text>
                 </Pressable>
                 <Pressable
                   style={[styles.selectorField, styles.halfInput]}
@@ -1665,9 +1752,17 @@ export default function EventsScreen() {
         presentationStyle="overFullScreen"
         onRequestClose={closeSelectionSheet}
       >
-        <Pressable style={styles.sheetOverlay} onPress={closeSelectionSheet}>
+        <View style={styles.sheetOverlay}>
+          <Pressable style={styles.sheetBackdrop} onPress={closeSelectionSheet} />
           <SafeAreaView style={styles.sheetSafeArea} edges={["bottom", "left", "right"]}>
-            <Pressable style={styles.sheet} onPress={() => {}}>
+            <View
+              style={[
+                styles.sheet,
+                selectionSheet === "startTime" || selectionSheet === "endTime"
+                  ? styles.timeSheet
+                  : null,
+              ]}
+            >
             <Text style={styles.sheetTitle}>
               {selectionSheet === "activity"
                 ? "활동 선택"
@@ -1794,7 +1889,7 @@ export default function EventsScreen() {
                         setSelectionSheet(null);
                       }}
                     >
-                      <Text style={styles.sheetOptionTitle}>{item}</Text>
+                      <Text style={styles.sheetOptionTitle}>{formatRepeatRuleLabel(item)}</Text>
                     </Pressable>
                   ))
                 : null}
@@ -1953,12 +2048,14 @@ export default function EventsScreen() {
               {selectionSheet === "startTime" || selectionSheet === "endTime" ? (
                 <View style={styles.timePickerCard}>
                   <Text style={styles.timePickerLabel}>시간 선택</Text>
+                  <Text style={styles.timePickerHint}>팝업을 닫으면 현재 선택한 시간이 적용됩니다.</Text>
                   <View style={styles.timeWheelRow}>
                     <View style={styles.timeWheelColumn}>
                       <Text style={styles.timeWheelHeader}>오전/오후</Text>
                       <FlatList
                         data={periodOptions}
                         keyExtractor={(item) => item}
+                        nestedScrollEnabled
                         initialScrollIndex={Math.max(
                           0,
                           periodOptions.findIndex((item) => item === (timeDraft?.period ?? "AM")),
@@ -2042,6 +2139,7 @@ export default function EventsScreen() {
                         ref={hourWheelRef}
                         data={loopedHourItems}
                         keyExtractor={(item) => item.key}
+                        nestedScrollEnabled
                         initialScrollIndex={getLoopAnchorIndex(hourOptions, timeDraft?.hour ?? "09")}
                         getItemLayout={(_, index) => ({
                           length: TIME_WHEEL_ITEM_HEIGHT,
@@ -2110,6 +2208,7 @@ export default function EventsScreen() {
                         ref={minuteWheelRef}
                         data={loopedMinuteItems}
                         keyExtractor={(item) => item.key}
+                        nestedScrollEnabled
                         initialScrollIndex={getLoopAnchorIndex(minuteOptions, timeDraft?.minute ?? "00")}
                         getItemLayout={(_, index) => ({
                           length: TIME_WHEEL_ITEM_HEIGHT,
@@ -2173,20 +2272,12 @@ export default function EventsScreen() {
                     </View>
                   </View>
 
-                  <Pressable
-                    style={styles.sheetActionButton}
-                    onPress={() => {
-                      closeSelectionSheet();
-                    }}
-                  >
-                    <Text style={styles.sheetActionButtonText}>시간 적용</Text>
-                  </Pressable>
                 </View>
               ) : null}
             </ScrollView>
-            </Pressable>
+            </View>
           </SafeAreaView>
-        </Pressable>
+        </View>
       </Modal>
 
       <Modal
@@ -2414,7 +2505,7 @@ export default function EventsScreen() {
           </View>
         </View>
       </Modal>
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -2428,6 +2519,15 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
     paddingBottom: 96,
     backgroundColor: colors.bg,
+  },
+  dayViewHeader: {
+    marginBottom: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+  dayViewHeaderText: {
+    flex: 1,
   },
   summaryRow: {
     marginBottom: 10,
@@ -2494,12 +2594,12 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   calendarCard: {
-    paddingHorizontal: 8,
+    marginHorizontal: -10,
+    paddingHorizontal: 2,
     paddingVertical: 12,
   },
   cardHeader: {
     flexDirection: "row",
-    justifyContent: "space-between",
     alignItems: "center",
     marginBottom: 10,
     gap: 12,
@@ -2529,6 +2629,12 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: colors.text,
   },
+  calendarMonthTitle: {
+    fontSize: 28,
+    lineHeight: 34,
+    fontWeight: "800",
+    color: colors.text,
+  },
   cardCaption: {
     marginTop: 4,
     color: colors.secondary,
@@ -2551,11 +2657,11 @@ const styles = StyleSheet.create({
   },
   weekHeader: {
     flexDirection: "row",
-    marginBottom: 4,
+    marginBottom: 6,
   },
   todayButtonRow: {
     alignItems: "center",
-    marginBottom: 10,
+    marginBottom: 12,
   },
   todayButton: {
     borderRadius: 999,
@@ -2581,13 +2687,20 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     width: "100%",
+    flex: 1,
+  },
+  calendarPagerViewport: {
+    overflow: "hidden",
+  },
+  calendarPage: {
+    justifyContent: "stretch",
   },
   calendarCell: {
     width: "14.285714%",
-    minHeight: 72,
+    height: "20%",
     borderRadius: 0,
     backgroundColor: colors.surfaceSoft,
-    paddingHorizontal: 2,
+    paddingHorizontal: 4,
     paddingVertical: 6,
     borderWidth: 0.5,
     borderColor: "#eef1ff",
@@ -2619,13 +2732,13 @@ const styles = StyleSheet.create({
     color: "#ffffff",
   },
   calendarEventTitle: {
-    marginTop: 4,
+    marginTop: 3,
     borderRadius: 8,
     backgroundColor: "#eef1ff",
     borderLeftWidth: 3,
     paddingHorizontal: 4,
     paddingVertical: 2,
-    fontSize: 10,
+    fontSize: 9,
     color: colors.text,
     overflow: "hidden",
   },
@@ -2952,6 +3065,9 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(12, 16, 40, 0.35)",
     justifyContent: "flex-end",
   },
+  sheetBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
   sheetSafeArea: {
     justifyContent: "flex-end",
   },
@@ -2961,6 +3077,10 @@ const styles = StyleSheet.create({
     borderTopRightRadius: radii.xl,
     backgroundColor: colors.surface,
     padding: 20,
+  },
+  timeSheet: {
+    maxHeight: "92%",
+    paddingBottom: 40,
   },
   sheetTitle: {
     fontSize: 20,
@@ -3007,6 +3127,7 @@ const styles = StyleSheet.create({
   },
   timePickerCard: {
     marginTop: 10,
+    flexShrink: 1,
   },
   datePickerCard: {
     marginTop: 10,
@@ -3016,10 +3137,15 @@ const styles = StyleSheet.create({
   },
   timePickerLabel: {
     marginTop: 12,
-    marginBottom: 10,
+    marginBottom: 6,
     fontSize: 13,
     fontWeight: "700",
     color: colors.secondary,
+  },
+  timePickerHint: {
+    marginBottom: 10,
+    fontSize: 12,
+    color: colors.textSoft,
   },
   timeWheelRow: {
     flexDirection: "row",
@@ -3075,6 +3201,20 @@ const styles = StyleSheet.create({
   timeWheelTextActive: {
     color: "#ffffff",
   },
+  sheetActionButton: {
+    alignSelf: "stretch",
+    marginTop: 14,
+    borderRadius: 999,
+    backgroundColor: colors.primary,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  sheetActionButtonText: {
+    color: "#ffffff",
+    fontSize: 13,
+    fontWeight: "700",
+    textAlign: "center",
+  },
   sheetEmptyCard: {
     borderRadius: radii.md,
     borderWidth: 1,
@@ -3094,19 +3234,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 21,
     color: colors.textSoft,
-  },
-  sheetActionButton: {
-    alignSelf: "flex-start",
-    marginTop: 14,
-    borderRadius: 999,
-    backgroundColor: colors.primary,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-  },
-  sheetActionButtonText: {
-    color: "#ffffff",
-    fontSize: 13,
-    fontWeight: "700",
   },
   dialogOverlay: {
     flex: 1,

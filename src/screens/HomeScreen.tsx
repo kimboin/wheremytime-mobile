@@ -1,34 +1,41 @@
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { mobileApiClient } from "@/api/client";
 import { useAuth } from "@/auth/AuthProvider";
-import {
-  clearActiveEventSession,
-  getActiveEventSession,
-  saveActiveEventSession,
-  type ActiveEventSession,
-} from "@/events/activeEventSession";
 import { colors, radii } from "@/theme";
 
-type EventItem = {
+type HomeSummaryTarget = {
   id: number;
-  occurrenceDate: string;
-  startAt: string | null;
-  endAt: string | null;
-  isAllDay: boolean;
-  title: string;
+  label: string;
   minutes: number;
-  targetLabel: string | null;
-  activityName: string;
-  activityColor: string | null;
+  eventCount: number;
+  lastEventDate: string | null;
 };
 
-function getUpcomingSortValue(event: EventItem) {
-  const parsed = new Date(`${event.occurrenceDate}T00:00:00`);
-  if (Number.isNaN(parsed.getTime())) return Number.MAX_SAFE_INTEGER;
-  return parsed.getTime();
-}
+type HomeSummaryActivity = {
+  id: number;
+  name: string;
+  minutes: number;
+  eventCount: number;
+};
+
+type HomeSummary = {
+  recentWindowStart: string;
+  recentWindowEnd: string;
+  mostMetTarget: HomeSummaryTarget | null;
+  mostTimeTarget: HomeSummaryTarget | null;
+  mostActiveActivity: HomeSummaryActivity | null;
+  leastActiveActivity: HomeSummaryActivity | null;
+  overdueTarget: {
+    id: number;
+    label: string;
+    lastEventDate: string | null;
+    cycleLabel: string;
+    dueDate: string | null;
+    overdueDays: number | null;
+  } | null;
+};
 
 function toDateString(value: Date) {
   const year = value.getFullYear();
@@ -45,192 +52,39 @@ function formatDateWithWeekday(value: string) {
   return `${value} (${weekday})`;
 }
 
-function getEventStartTime(event: EventItem) {
-  if (!event.startAt) return null;
-  const parsed = new Date(event.startAt);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed;
-}
-
-function getEventEndTime(event: EventItem) {
-  if (!event.endAt) return null;
-  const parsed = new Date(event.endAt);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return parsed;
-}
-
-function compareByStart(left: EventItem, right: EventItem) {
-  const leftStart = getEventStartTime(left)?.getTime() ?? getUpcomingSortValue(left);
-  const rightStart = getEventStartTime(right)?.getTime() ?? getUpcomingSortValue(right);
-  if (leftStart !== rightStart) return leftStart - rightStart;
-  return left.id - right.id;
-}
-
-function formatDateTimeLabel(value: string) {
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return "시간 미정";
-
-  const date = toDateString(parsed);
-  const hours = String(parsed.getHours()).padStart(2, "0");
-  const minutes = String(parsed.getMinutes()).padStart(2, "0");
-  const weekday = ["일", "월", "화", "수", "목", "금", "토"][parsed.getDay()];
-  return `${date} (${weekday}) ${hours}:${minutes}`;
-}
-
-function formatElapsedMinutes(startedAt: string, nowTick: number) {
-  const started = new Date(startedAt);
-  if (Number.isNaN(started.getTime())) return null;
-
-  const diffMs = Math.max(0, nowTick - started.getTime());
-  const totalMinutes = Math.floor(diffMs / 60_000);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-
-  if (hours === 0) {
-    return `${minutes}분 진행 중`;
-  }
-
-  return minutes === 0 ? `${hours}시간 진행 중` : `${hours}시간 ${minutes}분 진행 중`;
+function formatMinutes(minutes: number) {
+  if (minutes < 60) return `${minutes}분`;
+  const hours = Math.floor(minutes / 60);
+  const remain = minutes % 60;
+  return remain === 0 ? `${hours}시간` : `${hours}시간 ${remain}분`;
 }
 
 export default function HomeScreen() {
   const router = useRouter();
   const { isAuthenticated, isLoading, me } = useAuth();
-  const [events, setEvents] = useState<EventItem[]>([]);
+  const [summary, setSummary] = useState<HomeSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [activeSession, setActiveSession] = useState<ActiveEventSession | null>(null);
-  const [isTracking, setIsTracking] = useState(false);
-  const [sessionNowTick, setSessionNowTick] = useState(() => Date.now());
 
-  const todayKey = useMemo(() => toDateString(new Date()), []);
-  const range = useMemo(() => {
-    const start = new Date();
-    start.setDate(start.getDate() - 1);
-    const end = new Date();
-    end.setDate(end.getDate() + 1);
-    return {
-      start: toDateString(start),
-      end: toDateString(end),
-    };
-  }, []);
-  const tomorrowKey = useMemo(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return toDateString(tomorrow);
-  }, []);
-  const yesterdayKey = useMemo(() => {
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    return toDateString(yesterday);
+  const todayKey = toDateString(new Date());
+
+  const loadSummary = useCallback(async () => {
+    try {
+      setError(null);
+      const data = await mobileApiClient.get<HomeSummary>(
+        "/api/home/summary",
+        "홈 요약을 불러오지 못했어요.",
+      );
+      setSummary(data);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "홈 요약을 불러오지 못했어요.");
+    }
   }, []);
 
-  const nowTick = useMemo(() => Date.now(), [events]);
-  const pastEvents = useMemo(
-    () =>
-      [...events]
-        .filter((event) => {
-          if (event.occurrenceDate === yesterdayKey) return true;
-          if (event.occurrenceDate !== todayKey) return false;
-          if (event.isAllDay) return false;
-
-          const endTime = getEventEndTime(event);
-          const startTime = getEventStartTime(event);
-          const compareTime = endTime ?? startTime;
-          return compareTime ? compareTime.getTime() < nowTick : false;
-        })
-        .sort(compareByStart),
-    [events, nowTick, todayKey, yesterdayKey],
-  );
-  const upcomingEvents = useMemo(
-    () =>
-      [...events]
-        .filter((event) => {
-          if (event.occurrenceDate === tomorrowKey) return true;
-          if (event.occurrenceDate !== todayKey) return false;
-          if (event.isAllDay) return true;
-
-          const endTime = getEventEndTime(event);
-          const startTime = getEventStartTime(event);
-          const compareTime = endTime ?? startTime;
-          return compareTime ? compareTime.getTime() >= nowTick : true;
-        })
-        .sort(compareByStart),
-    [events, nowTick, todayKey, tomorrowKey],
-  );
   useEffect(() => {
     if (!isAuthenticated) return;
-
-    void (async () => {
-      try {
-        setError(null);
-        const data = await mobileApiClient.get<EventItem[]>(
-          `/api/events?start=${range.start}&end=${range.end}`,
-          "홈 일정을 불러오지 못했어요.",
-        );
-        setEvents(data);
-      } catch (loadError) {
-        setError(
-          loadError instanceof Error ? loadError.message : "홈 일정을 불러오지 못했어요.",
-        );
-      }
-    })();
-  }, [isAuthenticated, range.end, range.start]);
-
-  const loadActiveSession = useCallback(async () => {
-    const session = await getActiveEventSession();
-    setActiveSession(session);
-  }, []);
-
-  useFocusEffect(
-    useCallback(() => {
-      void loadActiveSession();
-    }, [loadActiveSession]),
-  );
-
-  useEffect(() => {
-    if (!activeSession) return;
-
-    setSessionNowTick(Date.now());
-    const timer = setInterval(() => {
-      setSessionNowTick(Date.now());
-    }, 1_000);
-
-    return () => clearInterval(timer);
-  }, [activeSession]);
-
-  const handleQuickTrack = async () => {
-    if (isTracking) return;
-
-    setIsTracking(true);
-    try {
-      if (!activeSession) {
-        const nextSession = { startedAt: new Date().toISOString() };
-        await saveActiveEventSession(nextSession);
-        setActiveSession(nextSession);
-        return;
-      }
-
-      const endedAt = new Date().toISOString();
-      const startedAtDate = new Date(activeSession.startedAt);
-      const safeDate = Number.isNaN(startedAtDate.getTime())
-        ? todayKey
-        : toDateString(startedAtDate);
-
-      router.push({
-        pathname: "/event-editor",
-        params: {
-          compose: "1",
-          date: safeDate,
-          startAt: activeSession.startedAt,
-          endAt: endedAt,
-          draftMode: "timer",
-        },
-      });
-    } finally {
-      setIsTracking(false);
-    }
-  };
+    void loadSummary();
+  }, [isAuthenticated, loadSummary]);
 
   if (isLoading) {
     return (
@@ -264,18 +118,7 @@ export default function HomeScreen() {
           refreshing={isRefreshing}
           onRefresh={async () => {
             setIsRefreshing(true);
-            try {
-              setError(null);
-              const data = await mobileApiClient.get<EventItem[]>(
-                `/api/events?start=${range.start}&end=${range.end}`,
-                "홈 일정을 불러오지 못했어요.",
-              );
-              setEvents(data);
-            } catch (loadError) {
-              setError(
-                loadError instanceof Error ? loadError.message : "홈 일정을 불러오지 못했어요.",
-              );
-            }
+            await loadSummary();
             setIsRefreshing(false);
           }}
           tintColor={colors.primary}
@@ -285,117 +128,84 @@ export default function HomeScreen() {
       <Text style={styles.eyebrow}>WhereMyTime</Text>
       <Text style={styles.title}>{me?.nickname ?? me?.email ?? "사용자"}님</Text>
       <Text style={styles.todayLabel}>{formatDateWithWeekday(todayKey)}</Text>
-      <Text style={styles.description}>이번 주 일정 흐름만 빠르게 보고, 상세 관리는 일정 탭에서 이어갑니다.</Text>
+      <Text style={styles.description}>
+        최근 흐름과 연락 주기를 넘긴 대상을 분리해서 보여줍니다. 최근 30일 요약과 지금 챙겨야 할
+        대상을 함께 확인할 수 있습니다.
+      </Text>
 
       <View style={styles.card}>
-        <View style={styles.columns}>
-          <View style={[styles.columnSection, styles.pastSection]}>
-            <Text style={[styles.cardTitle, styles.pastCardTitle]}>지난 일정</Text>
-            {pastEvents.slice(0, 4).map((event) => (
-              <Pressable
-                key={`past-${event.id}-${event.occurrenceDate}`}
-                style={styles.eventRow}
-                onPress={() =>
-                  router.push({
-                    pathname: "/event-editor",
-                    params: {
-                      date: event.occurrenceDate,
-                      eventId: String(event.id),
-                      occurrenceDate: event.occurrenceDate,
-                    },
-                  })
-                }
-              >
-                <View style={styles.eventRowContent}>
-                  <Text style={[styles.eventTitle, styles.pastEventTitle]}>{event.title}</Text>
-                  <Text style={[styles.eventMeta, styles.pastEventMeta]}>
-                    {formatDateWithWeekday(event.occurrenceDate)}
-                  </Text>
-                  <Text style={[styles.eventMeta, styles.pastEventMeta]}>
-                    {event.targetLabel ? `${event.targetLabel} · ` : ""}
-                    {event.activityName}
-                  </Text>
-                </View>
-                <View
-                  style={[
-                    styles.dot,
-                    styles.pastDot,
-                    { backgroundColor: event.activityColor ?? colors.borderStrong },
-                  ]}
-                />
-              </Pressable>
-            ))}
-            {pastEvents.length === 0 ? (
-              <Text style={[styles.eventMeta, styles.pastEventMeta]}>
-                어제부터 지금까지 지난 일정이 없습니다.
-              </Text>
-            ) : null}
-          </View>
+        <Text style={styles.cardTitle}>최근 30일 요약</Text>
+        <Text style={styles.cardDescription}>
+          {summary
+            ? `${summary.recentWindowStart}부터 ${summary.recentWindowEnd}까지의 기록을 기준으로 자주 만난 대상과 활동 흐름을 요약합니다.`
+            : "최근 30일 기록을 기준으로 자주 만난 대상과 활동 흐름을 요약합니다."}
+        </Text>
+        {error ? <Text style={styles.error}>{error}</Text> : null}
 
-          <View style={styles.columnDivider} />
+        <View style={styles.summaryRow}>
+          <Text style={styles.summaryLabel}>가장 여러번 만난 대상</Text>
+          <Text style={styles.summaryValue}>{summary?.mostMetTarget?.label ?? "-"}</Text>
+          <Text style={styles.summaryMeta}>
+            {summary?.mostMetTarget
+              ? `${summary.mostMetTarget.eventCount}번`
+              : "기록 없음"}
+          </Text>
+        </View>
 
-          <View style={styles.columnSection}>
-            <Text style={styles.cardTitle}>다가오는 일정</Text>
-            {error ? <Text style={styles.error}>{error}</Text> : null}
-            {upcomingEvents.slice(0, 4).map((event) => (
-              <Pressable
-                key={`${event.id}-${event.occurrenceDate}`}
-                style={styles.eventRow}
-                onPress={() =>
-                  router.push({
-                    pathname: "/event-editor",
-                    params: {
-                      date: event.occurrenceDate,
-                      eventId: String(event.id),
-                      occurrenceDate: event.occurrenceDate,
-                    },
-                  })
-                }
-              >
-                <View style={styles.eventRowContent}>
-                  <Text style={styles.eventTitle}>{event.title}</Text>
-                  <Text style={styles.eventMeta}>{formatDateWithWeekday(event.occurrenceDate)}</Text>
-                  <Text style={styles.eventMeta}>
-                    {event.targetLabel ? `${event.targetLabel} · ` : ""}
-                    {event.activityName}
-                  </Text>
-                </View>
-                <View style={[styles.dot, { backgroundColor: event.activityColor ?? colors.primary }]} />
-              </Pressable>
-            ))}
-            {upcomingEvents.length === 0 ? (
-              <Text style={styles.eventMeta}>다가오는 일정이 없습니다.</Text>
-            ) : null}
-          </View>
+        <View style={styles.summaryRow}>
+          <Text style={styles.summaryLabel}>가장 시간을 많이 보낸 대상</Text>
+          <Text style={styles.summaryValue}>{summary?.mostTimeTarget?.label ?? "-"}</Text>
+          <Text style={styles.summaryMeta}>
+            {summary?.mostTimeTarget
+              ? `${formatMinutes(summary.mostTimeTarget.minutes)} · ${summary.mostTimeTarget.eventCount}번`
+              : "기록 없음"}
+          </Text>
+        </View>
+
+        <View style={styles.summaryRow}>
+          <Text style={styles.summaryLabel}>가장 많이 가진 활동</Text>
+          <Text style={styles.summaryValue}>{summary?.mostActiveActivity?.name ?? "-"}</Text>
+          <Text style={styles.summaryMeta}>
+            {summary?.mostActiveActivity
+              ? `${formatMinutes(summary.mostActiveActivity.minutes)} · ${summary.mostActiveActivity.eventCount}건`
+              : "기록 없음"}
+          </Text>
+        </View>
+
+        <View style={styles.summaryRow}>
+          <Text style={styles.summaryLabel}>가장 적은 활동</Text>
+          <Text style={styles.summaryValue}>{summary?.leastActiveActivity?.name ?? "-"}</Text>
+          <Text style={styles.summaryMeta}>
+            {summary?.leastActiveActivity
+              ? `${formatMinutes(summary.leastActiveActivity.minutes)} · ${summary.leastActiveActivity.eventCount}건`
+              : "기록 없음"}
+          </Text>
         </View>
       </View>
 
-      <View style={styles.quickActionRow}>
-        <Pressable
-          style={[
-            styles.quickActionButton,
-            activeSession ? styles.stopButton : styles.startButton,
-            isTracking ? styles.quickActionButtonDisabled : null,
-          ]}
-          onPress={handleQuickTrack}
-          disabled={isTracking}
-        >
-          <Text style={styles.quickActionButtonText}>
-            {activeSession
-              ? isTracking
-                ? "종료 중..."
-                : "일정 종료"
-              : isTracking
-                ? "시작 중..."
-                : "일정 시작"}
+      <View style={styles.card}>
+        <Text style={styles.cardTitle}>주기 지난 대상</Text>
+        <Text style={styles.cardDescription}>
+          입력한 연락/만남 주기를 지난 대상 중, 가장 오래 전에 챙겨야 했던 사람을 먼저 보여줍니다.
+        </Text>
+        <View style={styles.summaryRow}>
+          <Text style={styles.summaryLabel}>지금 가장 먼저 챙길 대상</Text>
+          <Text style={styles.summaryValue}>{summary?.overdueTarget?.label ?? "-"}</Text>
+          <Text style={styles.summaryMeta}>
+            {summary?.overdueTarget
+              ? `${summary.overdueTarget.cycleLabel} 주기 · 마지막 일정 ${summary.overdueTarget.lastEventDate ?? "없음"}`
+              : "주기를 지난 대상이 없습니다."}
           </Text>
-        </Pressable>
+          {summary?.overdueTarget?.dueDate ? (
+            <Text style={styles.summaryMeta}>
+              기준일 {summary.overdueTarget.dueDate}
+              {summary.overdueTarget.overdueDays !== null
+                ? ` · ${summary.overdueTarget.overdueDays}일 지남`
+                : ""}
+            </Text>
+          ) : null}
+        </View>
       </View>
-      <Text style={styles.sessionHint}>
-        {activeSession
-          ? `${formatElapsedMinutes(activeSession.startedAt, sessionNowTick) ?? "진행 중"} · 시작 ${formatDateTimeLabel(activeSession.startedAt)}`
-          : "시작을 누르면 현재 시각을 기록하고, 종료 후 상세 내용을 입력합니다."}
-      </Text>
     </ScrollView>
   );
 }
@@ -443,43 +253,6 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: colors.secondary,
   },
-  quickActionRow: {
-    marginTop: 18,
-    flexDirection: "row",
-    gap: 10,
-  },
-  quickActionButton: {
-    flex: 1,
-    borderRadius: radii.lg,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-  },
-  quickActionButtonDisabled: {
-    opacity: 0.72,
-  },
-  startButton: {
-    backgroundColor: colors.primary,
-  },
-  stopButton: {
-    backgroundColor: colors.danger,
-  },
-  quickActionButtonText: {
-    textAlign: "center",
-    color: "#ffffff",
-    fontWeight: "700",
-    fontSize: 15,
-  },
-  sessionHint: {
-    marginTop: 10,
-    fontSize: 13,
-    lineHeight: 20,
-    color: colors.textSoft,
-  },
-  columns: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 12,
-  },
   card: {
     marginTop: 22,
     borderRadius: radii.lg,
@@ -488,73 +261,53 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     padding: 16,
   },
-  columnSection: {
-    flex: 1,
-  },
-  pastSection: {
-    opacity: 0.72,
-  },
-  columnDivider: {
-    width: 1,
-    alignSelf: "stretch",
-    backgroundColor: colors.border,
-  },
   cardTitle: {
     fontSize: 18,
     fontWeight: "700",
     color: colors.text,
   },
-  pastCardTitle: {
+  cardDescription: {
+    marginTop: 8,
+    fontSize: 14,
+    lineHeight: 20,
     color: colors.textSoft,
   },
-  eventRow: {
+  summaryRow: {
     marginTop: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 12,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
   },
-  eventRowContent: {
-    flex: 1,
+  summaryLabel: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.secondary,
   },
-  eventTitle: {
-    fontSize: 16,
+  summaryValue: {
+    marginTop: 6,
+    fontSize: 18,
     fontWeight: "700",
     color: colors.text,
   },
-  pastEventTitle: {
-    color: colors.textSoft,
-  },
-  eventMeta: {
+  summaryMeta: {
     marginTop: 4,
     fontSize: 14,
     color: colors.textSoft,
   },
-  pastEventMeta: {
-    color: colors.textMuted,
-  },
-  dot: {
-    width: 12,
-    height: 12,
-    borderRadius: 999,
-  },
-  pastDot: {
-    opacity: 0.65,
-  },
   error: {
-    marginTop: 12,
+    marginTop: 10,
     color: colors.danger,
-    fontSize: 14,
   },
   primaryButton: {
-    marginTop: 18,
-    borderRadius: radii.md,
+    marginTop: 20,
+    alignSelf: "flex-start",
     backgroundColor: colors.primary,
-    paddingVertical: 14,
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    borderRadius: radii.md,
   },
   primaryButtonText: {
-    textAlign: "center",
-    color: "#fff",
-    fontWeight: "700",
+    color: "#ffffff",
+    fontWeight: "600",
   },
 });

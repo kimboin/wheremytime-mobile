@@ -1,7 +1,10 @@
 import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
+import * as Contacts from "expo-contacts";
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,6 +22,7 @@ type Target = {
   label: string;
   name: string | null;
   phone: string | null;
+  extraPhone: string | null;
   relationTypeId: number | null;
   relationType: string | null;
   birthDate: string | null;
@@ -35,11 +39,18 @@ type RelationType = {
   name: string;
 };
 
+type ContactItem = {
+  id: string;
+  name: string;
+  phone: string;
+};
+
 type SelectionSheet = "relation" | "birthCalendar" | "gender" | "notifyPreset" | "notifyUnit";
 
 const initialForm = {
   name: "",
   phone: "",
+  extraPhone: "",
   relationTypeId: "",
   birthDate: "",
   birthCalendar: "SOLAR",
@@ -97,16 +108,57 @@ function parseLegacyNotifyCycle(value: string | null) {
   };
 }
 
-function formatBirth(target: Target) {
-  if (!target.birthDate) return null;
-  return `${target.birthDate}${target.birthCalendar === "LUNAR" ? " · 음력" : " · 양력"}`;
-}
-
 function formatGender(value: string | null) {
   if (value === "M") return "남성";
   if (value === "F") return "여성";
-  if (value === "O") return "기타";
   return null;
+}
+
+function normalizePhoneNumber(value: string) {
+  const hasPlusPrefix = value.trim().startsWith("+");
+  const digits = value.replace(/\D/g, "");
+
+  if (digits.startsWith("82")) {
+    const local = digits.slice(2);
+    if (!local) return "";
+    if (local.startsWith("0")) return local;
+    return `0${local}`;
+  }
+
+  return hasPlusPrefix ? `+${digits}` : digits;
+}
+
+function isKoreanPhoneNumber(value: string) {
+  return /^0\d+$/.test(value);
+}
+
+function formatBirthDate(value: string) {
+  const digits = value.replace(/\D/g, "").slice(0, 8);
+
+  if (digits.length <= 4) return digits;
+  if (digits.length <= 6) return `${digits.slice(0, 4)}-${digits.slice(4)}`;
+  return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6)}`;
+}
+
+function formatPhoneNumber(value: string) {
+  const normalized = normalizePhoneNumber(value);
+
+  if (!normalized) return "";
+  if (!isKoreanPhoneNumber(normalized)) return normalized;
+
+  const digits = normalized.slice(0, 11);
+
+  if (digits.startsWith("02")) {
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 5) return `${digits.slice(0, 2)}-${digits.slice(2)}`;
+    if (digits.length <= 9) return `${digits.slice(0, 2)}-${digits.slice(2, digits.length - 4)}-${digits.slice(-4)}`;
+    return `${digits.slice(0, 2)}-${digits.slice(2, 6)}-${digits.slice(6)}`;
+  }
+
+  if (digits.length <= 3) return digits;
+  if (digits.length <= 7) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+  if (digits.length <= 10) return `${digits.slice(0, 3)}-${digits.slice(3, 6)}-${digits.slice(6)}`;
+  return `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
 }
 
 export default function TargetEditorScreen() {
@@ -117,13 +169,20 @@ export default function TargetEditorScreen() {
   const [relationTypes, setRelationTypes] = useState<RelationType[]>([]);
   const [selectionSheet, setSelectionSheet] = useState<SelectionSheet | null>(null);
   const [form, setForm] = useState(initialForm);
+  const [contactQuery, setContactQuery] = useState("");
+  const [contactOptions, setContactOptions] = useState<ContactItem[]>([]);
+  const [selectedContactIds, setSelectedContactIds] = useState<string[]>([]);
+  const [isContactPickerOpen, setIsContactPickerOpen] = useState(false);
+  const [isLoadingContacts, setIsLoadingContacts] = useState(false);
+  const [isLoadingTargetData, setIsLoadingTargetData] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Target | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const selectedTargetId = typeof params.targetId === "string" ? Number(params.targetId) : null;
+  const hasTargetId = selectedTargetId !== null && !Number.isNaN(selectedTargetId);
   const selectedTarget =
-    selectedTargetId === null || Number.isNaN(selectedTargetId)
+    !hasTargetId
       ? null
       : targets.find((item) => item.id === selectedTargetId) ?? null;
   const isCreateOpen = params.compose === "1";
@@ -136,12 +195,24 @@ export default function TargetEditorScreen() {
   const selectedNotifyUnit =
     notifyUnitOptions.find((item) => item.value === form.notifyIntervalUnit) ?? null;
   const selectedGender = formatGender(form.gender || null);
+  const filteredContactOptions = useMemo(
+    () =>
+      contactOptions.filter((contact) =>
+        `${contact.name} ${contact.phone}`.toLowerCase().includes(contactQuery.trim().toLowerCase()),
+      ),
+    [contactOptions, contactQuery],
+  );
+  const selectedContactCount = selectedContactIds.length;
+  const isAllFilteredSelected =
+    filteredContactOptions.length > 0 &&
+    filteredContactOptions.every((contact) => selectedContactIds.includes(contact.id));
 
   useEffect(() => {
     if (!isAuthenticated) return;
 
     const load = async () => {
       try {
+        setIsLoadingTargetData(true);
         setError(null);
         const [targetData, relationData] = await Promise.all([
           mobileApiClient.get<Target[]>("/api/targets", "대상을 불러오지 못했어요."),
@@ -151,6 +222,8 @@ export default function TargetEditorScreen() {
         setRelationTypes(relationData);
       } catch (loadError) {
         setError(loadError instanceof Error ? loadError.message : "대상을 불러오지 못했어요.");
+      } finally {
+        setIsLoadingTargetData(false);
       }
     };
 
@@ -162,9 +235,10 @@ export default function TargetEditorScreen() {
       const parsedLegacyNotifyCycle = parseLegacyNotifyCycle(selectedTarget.notifyCycle);
       setForm({
         name: selectedTarget.name ?? selectedTarget.label,
-        phone: selectedTarget.phone ?? "",
+        phone: formatPhoneNumber(selectedTarget.phone ?? ""),
+        extraPhone: formatPhoneNumber(selectedTarget.extraPhone ?? ""),
         relationTypeId: selectedTarget.relationTypeId ? String(selectedTarget.relationTypeId) : "",
-        birthDate: selectedTarget.birthDate ?? "",
+        birthDate: formatBirthDate(selectedTarget.birthDate ?? ""),
         birthCalendar: selectedTarget.birthCalendar === "LUNAR" ? "LUNAR" : "SOLAR",
         gender: selectedTarget.gender ?? "",
         notifyPreset:
@@ -197,8 +271,129 @@ export default function TargetEditorScreen() {
   const closeEditor = () => {
     setSelectionSheet(null);
     setPendingDelete(null);
+    setIsContactPickerOpen(false);
+    setSelectedContactIds([]);
     setError(null);
     router.back();
+  };
+
+  const openContactPicker = async () => {
+    try {
+      setIsLoadingContacts(true);
+      setError(null);
+
+      const existingPermission = await Contacts.getPermissionsAsync();
+      const permission =
+        existingPermission.status === "granted"
+          ? existingPermission
+          : await Contacts.requestPermissionsAsync();
+
+      if (permission.status !== "granted") {
+        setError("연락처 권한이 없어 가져올 수 없어요.");
+        return;
+      }
+
+      const response = await Contacts.getContactsAsync({
+        fields: [Contacts.Fields.PhoneNumbers],
+        sort: Contacts.SortTypes.FirstName,
+      });
+
+      const nextContacts = response.data
+        .map((contact) => {
+          const phone = contact.phoneNumbers
+            ?.map((item) => item.number?.trim() ?? "")
+            .find((item) => item.length > 0);
+
+          if (!contact.name || !phone) return null;
+
+          return {
+            id: contact.id,
+            name: contact.name,
+            phone: formatPhoneNumber(phone),
+          };
+        })
+        .filter((contact): contact is ContactItem => Boolean(contact))
+        .sort((left, right) => left.name.localeCompare(right.name, "ko"));
+
+      if (nextContacts.length === 0) {
+        setError("전화번호가 있는 연락처가 없습니다.");
+        return;
+      }
+
+      setContactOptions(nextContacts);
+      setContactQuery("");
+      setSelectedContactIds([]);
+      setIsContactPickerOpen(true);
+    } catch (contactError) {
+      setError(contactError instanceof Error ? contactError.message : "연락처를 불러오지 못했어요.");
+    } finally {
+      setIsLoadingContacts(false);
+    }
+  };
+
+  const toggleContact = (contactId: string) => {
+    setSelectedContactIds((prev) =>
+      prev.includes(contactId) ? prev.filter((id) => id !== contactId) : [...prev, contactId],
+    );
+  };
+
+  const toggleSelectAllFilteredContacts = () => {
+    setSelectedContactIds((prev) => {
+      if (isAllFilteredSelected) {
+        return prev.filter((id) => !filteredContactOptions.some((contact) => contact.id === id));
+      }
+
+      const next = new Set(prev);
+      for (const contact of filteredContactOptions) {
+        next.add(contact.id);
+      }
+      return [...next];
+    });
+  };
+
+  const createTargetsFromSelectedContacts = async () => {
+    if (selectedContactIds.length === 0) {
+      setError("추가할 연락처를 선택하세요.");
+      return;
+    }
+
+    try {
+      setIsSubmitting(true);
+      setError(null);
+
+      const selectedContacts = contactOptions.filter((contact) => selectedContactIds.includes(contact.id));
+
+      await Promise.all(
+        selectedContacts.map((contact) =>
+          mobileApiClient.post<Target>(
+            "/api/targets",
+            {
+              label: contact.name,
+              name: contact.name,
+              phone: formatPhoneNumber(contact.phone) || null,
+              extraPhone: null,
+              relationTypeId: null,
+              birthDate: null,
+              birthCalendar: null,
+              gender: null,
+              notifyIntervalValue: null,
+              notifyIntervalUnit: null,
+              memo: null,
+            },
+            "대상을 저장하지 못했어요.",
+          ),
+        ),
+      );
+
+      setIsContactPickerOpen(false);
+      setSelectedContactIds([]);
+      setContactQuery("");
+      router.replace("/(tabs)/targets");
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : "대상을 저장하지 못했어요.");
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const submit = async () => {
@@ -235,6 +430,7 @@ export default function TargetEditorScreen() {
                 label: form.name.trim(),
                 name: form.name.trim(),
                 phone: form.phone.trim() || null,
+                extraPhone: form.extraPhone.trim() || null,
                 relationTypeId: form.relationTypeId ? Number(form.relationTypeId) : null,
                 birthDate: form.birthDate.trim() || null,
                 birthCalendar: form.birthDate.trim() ? form.birthCalendar : null,
@@ -251,6 +447,7 @@ export default function TargetEditorScreen() {
                 label: form.name.trim(),
                 name: form.name.trim(),
                 phone: form.phone.trim() || null,
+                extraPhone: form.extraPhone.trim() || null,
                 relationTypeId: form.relationTypeId ? Number(form.relationTypeId) : null,
                 birthDate: form.birthDate.trim() || null,
                 birthCalendar: form.birthDate.trim() ? form.birthCalendar : null,
@@ -263,7 +460,7 @@ export default function TargetEditorScreen() {
             })
       );
 
-      router.replace("/(tabs)/targets");
+      router.back();
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : "대상을 저장하지 못했어요.");
     } finally {
@@ -277,16 +474,35 @@ export default function TargetEditorScreen() {
         method: "DELETE",
         fallbackMessage: "대상을 삭제하지 못했어요.",
       });
-      router.replace("/(tabs)/targets");
+      router.back();
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : "대상을 삭제하지 못했어요.");
     }
   };
 
-  const title = useMemo(() => (isEditing ? "대상 상세" : "새 대상 추가"), [isEditing]);
+  const title = useMemo(() => (hasTargetId ? "대상 상세" : "새 대상 추가"), [hasTargetId]);
 
   if (!isLoading && !isAuthenticated) {
     return <Redirect href="/login" />;
+  }
+
+  if (hasTargetId && isLoadingTargetData && !selectedTarget) {
+    return (
+      <SafeAreaView style={styles.safeArea} edges={["top", "bottom"]}>
+        <View style={styles.container}>
+          <View style={styles.header}>
+            <Pressable style={styles.headerGhostButton} onPress={closeEditor}>
+              <Text style={styles.headerGhostText}>닫기</Text>
+            </Pressable>
+            <Text style={styles.title}>{title}</Text>
+            <View style={styles.headerSpacer} />
+          </View>
+          <View style={styles.loadingCard}>
+            <Text style={styles.loadingText}>대상 정보를 불러오는 중...</Text>
+          </View>
+        </View>
+      </SafeAreaView>
+    );
   }
 
   return (
@@ -304,6 +520,20 @@ export default function TargetEditorScreen() {
 
         <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
           <View style={styles.card}>
+            {!isEditing ? (
+              <Pressable
+                style={[
+                  styles.contactImportButton,
+                  isLoadingContacts ? styles.contactImportButtonDisabled : null,
+                ]}
+                onPress={openContactPicker}
+                disabled={isLoadingContacts || isSubmitting}
+              >
+                <Text style={styles.contactImportButtonText}>
+                  {isLoadingContacts ? "연락처 불러오는 중..." : "휴대폰 연락처 가져오기"}
+                </Text>
+              </Pressable>
+            ) : null}
             <TextInput
               style={styles.input}
               placeholder="이름"
@@ -313,10 +543,23 @@ export default function TargetEditorScreen() {
             />
             <TextInput
               style={styles.input}
-              placeholder="전화번호"
+              placeholder="연락처1"
               placeholderTextColor={colors.textMuted}
               value={form.phone}
-              onChangeText={(value) => setForm((prev) => ({ ...prev, phone: value }))}
+              keyboardType="phone-pad"
+              onChangeText={(value) =>
+                setForm((prev) => ({ ...prev, phone: formatPhoneNumber(value) }))
+              }
+            />
+            <TextInput
+              style={styles.input}
+              placeholder="연락처2"
+              placeholderTextColor={colors.textMuted}
+              value={form.extraPhone}
+              keyboardType="phone-pad"
+              onChangeText={(value) =>
+                setForm((prev) => ({ ...prev, extraPhone: formatPhoneNumber(value) }))
+              }
             />
             <Pressable style={styles.selectorField} onPress={() => setSelectionSheet("relation")}>
               <Text style={styles.selectorLabel}>관계</Text>
@@ -329,7 +572,10 @@ export default function TargetEditorScreen() {
               placeholder="생일 YYYY-MM-DD"
               placeholderTextColor={colors.textMuted}
               value={form.birthDate}
-              onChangeText={(value) => setForm((prev) => ({ ...prev, birthDate: value }))}
+              keyboardType="number-pad"
+              onChangeText={(value) =>
+                setForm((prev) => ({ ...prev, birthDate: formatBirthDate(value) }))
+              }
             />
             <Pressable
               style={styles.selectorField}
@@ -357,24 +603,24 @@ export default function TargetEditorScreen() {
             </Pressable>
             {form.notifyPreset === "CUSTOM" ? (
               <View style={styles.inlineRow}>
+                <Pressable
+                  style={[styles.selectorField, styles.halfInput]}
+                  onPress={() => setSelectionSheet("notifyUnit")}
+                >
+                  <Text style={styles.selectorLabel}>주기 단위</Text>
+                  <Text style={selectedNotifyUnit ? styles.selectorValue : styles.selectorPlaceholder}>
+                    {selectedNotifyUnit?.label ?? "단위 선택"}
+                  </Text>
+                </Pressable>
                 <TextInput
                   style={[styles.input, styles.halfInput]}
-                  placeholder="주기 값"
+                  placeholder="주기 수"
                   placeholderTextColor={colors.textMuted}
                   value={form.notifyIntervalValue}
                   onChangeText={(value) =>
                     setForm((prev) => ({ ...prev, notifyIntervalValue: value }))
                   }
                 />
-                <Pressable
-                  style={[styles.selectorField, styles.halfInput]}
-                  onPress={() => setSelectionSheet("notifyUnit")}
-                >
-                  <Text style={styles.selectorLabel}>단위</Text>
-                  <Text style={selectedNotifyUnit ? styles.selectorValue : styles.selectorPlaceholder}>
-                    {selectedNotifyUnit?.label ?? "단위 선택"}
-                  </Text>
-                </Pressable>
               </View>
             ) : null}
             <TextInput
@@ -387,14 +633,6 @@ export default function TargetEditorScreen() {
             />
           </View>
 
-          {selectedTarget ? (
-            <View style={styles.detailCard}>
-              <Text style={styles.detailLine}>관계: {selectedTarget.relationType ?? "관계 없음"}</Text>
-              <Text style={styles.detailLine}>생일: {formatBirth(selectedTarget) ?? "-"}</Text>
-              <Text style={styles.detailLine}>성별: {formatGender(selectedTarget.gender) ?? "-"}</Text>
-              <Text style={styles.detailLine}>연락 주기: {selectedTarget.notifyCycle ?? "-"}</Text>
-            </View>
-          ) : null}
         </ScrollView>
 
         <View style={styles.actionBar}>
@@ -479,7 +717,6 @@ export default function TargetEditorScreen() {
                     { value: "", label: "선택 안 함" },
                     { value: "M", label: "남성" },
                     { value: "F", label: "여성" },
-                    { value: "O", label: "기타" },
                   ].map((item) => (
                     <Pressable
                       key={item.value || "none"}
@@ -541,6 +778,98 @@ export default function TargetEditorScreen() {
       </Modal>
 
       <Modal
+        visible={isContactPickerOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setIsContactPickerOpen(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalKeyboardFrame}
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          keyboardVerticalOffset={Platform.OS === "ios" ? 12 : 0}
+        >
+          <Pressable style={styles.sheetOverlay} onPress={() => setIsContactPickerOpen(false)}>
+            <Pressable style={[styles.sheet, styles.contactSheet]} onPress={() => {}}>
+              <Text style={styles.sheetTitle}>연락처 선택</Text>
+              <View style={styles.contactPickerToolbar}>
+                <Text style={styles.contactPickerMeta}>선택 {selectedContactCount}건</Text>
+                <Pressable style={styles.contactSelectAllButton} onPress={toggleSelectAllFilteredContacts}>
+                  <Text style={styles.contactSelectAllButtonText}>
+                    {isAllFilteredSelected ? "전체 해제" : "전체 선택"}
+                  </Text>
+                </Pressable>
+              </View>
+              <TextInput
+                style={styles.searchInput}
+                placeholder="이름 또는 전화번호 검색"
+                placeholderTextColor={colors.textMuted}
+                value={contactQuery}
+                onChangeText={setContactQuery}
+              />
+              <ScrollView style={styles.sheetList} keyboardShouldPersistTaps="handled">
+                {filteredContactOptions.map((contact) => (
+                  <Pressable
+                    key={contact.id}
+                    style={[
+                      styles.sheetOption,
+                      selectedContactIds.includes(contact.id) ? styles.sheetOptionActive : null,
+                    ]}
+                    onPress={() => toggleContact(contact.id)}
+                  >
+                    <View style={styles.contactOptionRow}>
+                      <View style={styles.contactOptionText}>
+                        <Text style={styles.sheetOptionTitle}>{contact.name}</Text>
+                        <Text style={styles.sheetOptionMeta}>{contact.phone}</Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.contactCheck,
+                          selectedContactIds.includes(contact.id) ? styles.contactCheckActive : null,
+                        ]}
+                      >
+                        <Text style={styles.contactCheckText}>
+                          {selectedContactIds.includes(contact.id) ? "✓" : ""}
+                        </Text>
+                      </View>
+                    </View>
+                  </Pressable>
+                ))}
+                {filteredContactOptions.length === 0 ? (
+                  <View style={styles.emptyContactCard}>
+                    <Text style={styles.emptyContactText}>표시할 연락처가 없습니다.</Text>
+                  </View>
+                ) : null}
+              </ScrollView>
+              <View style={styles.contactPickerActions}>
+                <Pressable
+                  style={styles.dialogGhost}
+                  onPress={() => {
+                    setIsContactPickerOpen(false);
+                    setSelectedContactIds([]);
+                    setContactQuery("");
+                  }}
+                >
+                  <Text style={styles.dialogGhostText}>취소</Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.saveButton,
+                    selectedContactCount === 0 || isSubmitting ? styles.contactImportButtonDisabled : null,
+                  ]}
+                  onPress={createTargetsFromSelectedContacts}
+                  disabled={selectedContactCount === 0 || isSubmitting}
+                >
+                  <Text style={styles.saveButtonText}>
+                    {isSubmitting ? "추가 중..." : `선택한 연락처 추가${selectedContactCount ? ` (${selectedContactCount})` : ""}`}
+                  </Text>
+                </Pressable>
+              </View>
+            </Pressable>
+          </Pressable>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal
         visible={pendingDelete !== null}
         transparent
         animationType="fade"
@@ -577,6 +906,9 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: colors.bg,
+  },
+  modalKeyboardFrame: {
+    flex: 1,
   },
   container: {
     flex: 1,
@@ -628,18 +960,17 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     padding: 16,
   },
-  detailCard: {
+  loadingCard: {
     marginTop: 12,
     borderRadius: radii.lg,
     borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surfaceSoft,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface,
     padding: 16,
   },
-  detailLine: {
-    fontSize: 14,
+  loadingText: {
+    fontSize: 15,
     color: colors.textSoft,
-    marginTop: 4,
   },
   input: {
     borderWidth: 1,
@@ -651,6 +982,35 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: colors.text,
     marginBottom: 10,
+  },
+  searchInput: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceSoft,
+    borderRadius: radii.md,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 15,
+    color: colors.text,
+    marginTop: 4,
+    marginBottom: 10,
+  },
+  contactImportButton: {
+    borderRadius: radii.md,
+    backgroundColor: colors.surfaceSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    marginBottom: 12,
+  },
+  contactImportButtonDisabled: {
+    opacity: 0.7,
+  },
+  contactImportButtonText: {
+    textAlign: "center",
+    color: colors.text,
+    fontWeight: "700",
   },
   selectorField: {
     borderWidth: 1,
@@ -729,6 +1089,9 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     padding: 20,
   },
+  contactSheet: {
+    maxHeight: "82%",
+  },
   sheetTitle: {
     fontSize: 20,
     fontWeight: "700",
@@ -737,6 +1100,31 @@ const styles = StyleSheet.create({
   },
   sheetList: {
     flexGrow: 0,
+  },
+  contactPickerToolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    marginBottom: 2,
+  },
+  contactPickerMeta: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.secondary,
+  },
+  contactSelectAllButton: {
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceSoft,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  contactSelectAllButtonText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: colors.text,
   },
   sheetOption: {
     borderRadius: radii.md,
@@ -747,6 +1135,34 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     marginTop: 10,
   },
+  contactOptionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  contactOptionText: {
+    flex: 1,
+  },
+  contactCheck: {
+    width: 24,
+    height: 24,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.surface,
+  },
+  contactCheckActive: {
+    backgroundColor: colors.primary,
+    borderColor: colors.primary,
+  },
+  contactCheckText: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "700",
+  },
   sheetOptionActive: {
     borderColor: colors.accent,
     backgroundColor: "#eef1ff",
@@ -755,6 +1171,29 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "700",
     color: colors.text,
+  },
+  sheetOptionMeta: {
+    marginTop: 4,
+    fontSize: 13,
+    color: colors.textSoft,
+  },
+  emptyContactCard: {
+    marginTop: 10,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: colors.border,
+    padding: 14,
+    backgroundColor: colors.surfaceSoft,
+  },
+  emptyContactText: {
+    fontSize: 14,
+    color: colors.textSoft,
+  },
+  contactPickerActions: {
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 14,
   },
   dialogOverlay: {
     flex: 1,

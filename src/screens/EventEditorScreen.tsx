@@ -71,6 +71,14 @@ type CalendarDay = {
 };
 
 const repeatRules = ["NONE", "DAILY", "WEEKLY", "BIWEEKLY", "MONTHLY", "YEARLY"];
+const repeatRuleLabels: Record<string, string> = {
+  NONE: "반복 안 함",
+  DAILY: "매일",
+  WEEKLY: "매주",
+  BIWEEKLY: "2주마다",
+  MONTHLY: "매월",
+  YEARLY: "매년",
+};
 const travelTimeOptions = [
   { value: "0", label: "없음" },
   { value: "5", label: "5분" },
@@ -139,6 +147,11 @@ function formatInputTime(value: string | null) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function formatRepeatRuleLabel(value: string | null) {
+  if (!value) return repeatRuleLabels.NONE;
+  return repeatRuleLabels[value] ?? value;
 }
 
 function formatMinutes(minutes: number) {
@@ -1125,7 +1138,7 @@ export default function EventEditorScreen() {
                   onPress={() => setSelectionSheet("repeat")}
                 >
                   <Text style={styles.selectorLabel}>반복</Text>
-                  <Text style={styles.selectorValue}>{form.repeatRule}</Text>
+                  <Text style={styles.selectorValue}>{formatRepeatRuleLabel(form.repeatRule)}</Text>
                 </Pressable>
                 <Pressable
                   style={[styles.selectorField, styles.halfInput]}
@@ -1192,9 +1205,17 @@ export default function EventEditorScreen() {
         presentationStyle="overFullScreen"
         onRequestClose={closeSelectionSheet}
       >
-        <Pressable style={styles.sheetOverlay} onPress={closeSelectionSheet}>
+        <View style={styles.sheetOverlay}>
+          <Pressable style={styles.sheetBackdrop} onPress={closeSelectionSheet} />
           <SafeAreaView style={styles.sheetSafeArea} edges={["bottom", "left", "right"]}>
-            <Pressable style={styles.sheet} onPress={() => {}}>
+            <View
+              style={[
+                styles.sheet,
+                selectionSheet === "startTime" || selectionSheet === "endTime"
+                  ? styles.timeSheet
+                  : null,
+              ]}
+            >
               <Text style={styles.sheetTitle}>
                 {selectionSheet === "activity"
                   ? "활동 선택"
@@ -1221,12 +1242,14 @@ export default function EventEditorScreen() {
               {selectionSheet === "startTime" || selectionSheet === "endTime" ? (
                 <View style={styles.timePickerCard}>
                   <Text style={styles.timePickerLabel}>시간 선택</Text>
+                  <Text style={styles.timePickerHint}>팝업을 닫으면 현재 선택한 시간이 적용됩니다.</Text>
                   <View style={styles.timeWheelRow}>
                     <View style={styles.timeWheelColumn}>
                       <Text style={styles.timeWheelHeader}>오전/오후</Text>
                       <FlatList
                         data={periodOptions}
                         keyExtractor={(item) => item}
+                        nestedScrollEnabled
                         initialScrollIndex={Math.max(
                           0,
                           periodOptions.findIndex((item) => item === (timeDraft?.period ?? "AM")),
@@ -1310,6 +1333,7 @@ export default function EventEditorScreen() {
                         ref={hourWheelRef}
                         data={loopedHourItems}
                         keyExtractor={(item) => item.key}
+                        nestedScrollEnabled
                         initialScrollIndex={getLoopAnchorIndex(hourOptions, timeDraft?.hour ?? "09")}
                         getItemLayout={(_, index) => ({
                           length: TIME_WHEEL_ITEM_HEIGHT,
@@ -1378,6 +1402,7 @@ export default function EventEditorScreen() {
                         ref={minuteWheelRef}
                         data={loopedMinuteItems}
                         keyExtractor={(item) => item.key}
+                        nestedScrollEnabled
                         initialScrollIndex={getLoopAnchorIndex(minuteOptions, timeDraft?.minute ?? "00")}
                         getItemLayout={(_, index) => ({
                           length: TIME_WHEEL_ITEM_HEIGHT,
@@ -1441,14 +1466,6 @@ export default function EventEditorScreen() {
                     </View>
                   </View>
 
-                  <Pressable
-                    style={styles.sheetActionButton}
-                    onPress={() => {
-                      closeSelectionSheet();
-                    }}
-                  >
-                    <Text style={styles.sheetActionButtonText}>시간 적용</Text>
-                  </Pressable>
                 </View>
               ) : (
                 <ScrollView style={styles.sheetList}>
@@ -1554,7 +1571,7 @@ export default function EventEditorScreen() {
                             setSelectionSheet(null);
                           }}
                         >
-                          <Text style={styles.sheetOptionTitle}>{item}</Text>
+                          <Text style={styles.sheetOptionTitle}>{formatRepeatRuleLabel(item)}</Text>
                         </Pressable>
                       ))
                     : null}
@@ -1712,9 +1729,9 @@ export default function EventEditorScreen() {
                   ) : null}
                 </ScrollView>
               )}
-            </Pressable>
+            </View>
           </SafeAreaView>
-        </Pressable>
+        </View>
       </Modal>
 
       <Modal
@@ -2465,6 +2482,9 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(12, 16, 40, 0.35)",
     justifyContent: "flex-end",
   },
+  sheetBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+  },
   sheetSafeArea: {
     justifyContent: "flex-end",
   },
@@ -2474,6 +2494,10 @@ const styles = StyleSheet.create({
     borderTopRightRadius: radii.xl,
     backgroundColor: colors.surface,
     padding: 20,
+  },
+  timeSheet: {
+    maxHeight: "92%",
+    paddingBottom: 40,
   },
   sheetTitle: {
     fontSize: 20,
@@ -2520,6 +2544,7 @@ const styles = StyleSheet.create({
   },
   timePickerCard: {
     marginTop: 10,
+    flexShrink: 1,
   },
   datePickerCard: {
     marginTop: 10,
@@ -2529,10 +2554,15 @@ const styles = StyleSheet.create({
   },
   timePickerLabel: {
     marginTop: 12,
-    marginBottom: 10,
+    marginBottom: 6,
     fontSize: 13,
     fontWeight: "700",
     color: colors.secondary,
+  },
+  timePickerHint: {
+    marginBottom: 10,
+    fontSize: 12,
+    color: colors.textSoft,
   },
   timeWheelRow: {
     flexDirection: "row",
@@ -2588,6 +2618,20 @@ const styles = StyleSheet.create({
   timeWheelTextActive: {
     color: "#ffffff",
   },
+  sheetActionButton: {
+    alignSelf: "stretch",
+    marginTop: 14,
+    borderRadius: 999,
+    backgroundColor: colors.primary,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  sheetActionButtonText: {
+    color: "#ffffff",
+    fontSize: 13,
+    fontWeight: "700",
+    textAlign: "center",
+  },
   sheetEmptyCard: {
     borderRadius: radii.md,
     borderWidth: 1,
@@ -2607,19 +2651,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 21,
     color: colors.textSoft,
-  },
-  sheetActionButton: {
-    alignSelf: "flex-start",
-    marginTop: 14,
-    borderRadius: 999,
-    backgroundColor: colors.primary,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-  },
-  sheetActionButtonText: {
-    color: "#ffffff",
-    fontSize: 13,
-    fontWeight: "700",
   },
   dialogOverlay: {
     flex: 1,

@@ -24,6 +24,14 @@ export default function RootLayout() {
             }}
           />
           <Stack.Screen
+            name="events-day"
+            options={{
+              headerShown: false,
+              presentation: "card",
+              animation: "slide_from_right",
+            }}
+          />
+          <Stack.Screen
             name="target-editor"
             options={{
               headerShown: false,
